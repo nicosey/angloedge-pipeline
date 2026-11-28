@@ -188,11 +188,23 @@ class TestMarkdownDelivery(unittest.TestCase):
                 self.assertEqual(f.read(), msg)
 
 
+class _Wednesday(datetime):
+    """datetime with now() pinned to a weekday, so weekend skips don't fire."""
+    @classmethod
+    def now(cls, tz=None):
+        return cls(2026, 11, 25, 9, 0, tzinfo=tz)
+
+
 class TestGitHubDelivery(unittest.TestCase):
 
     def setUp(self):
         from delivery import GitHubDelivery
         self.cls = GitHubDelivery
+        # GitHubDelivery skips publishing at weekends; pin "now" to a Wednesday
+        # so these tests don't fail on Saturdays and Sundays.
+        pin = patch("delivery.datetime", _Wednesday)
+        pin.start()
+        self.addCleanup(pin.stop)
 
     def _msg(self):
         return (
@@ -1655,11 +1667,12 @@ class TestRnsDigest(unittest.TestCase):
     def test_posts_short_insight_kept_whole(self):
         import rns_digest as d
         from datetime import date
-        posts = d.build_posts([self._item("A recommended offer is likely to complete.")], 1722, date(2026, 11, 23))
+        posts = d.build_posts([self._item("A recommended offer is likely to complete.")], 1722)
         self.assertEqual(posts, [
-            "Today's highest-impact UK market announcements 📋\nMon 23 November 2026",
-            "$RBD Reabold Resources — 9/10\nRecommended All Share Offer\nA recommended offer is likely to complete.",
-            "Scored and explained, plus filing history for 1,700+ UK companies → angloedge.com/announcements/today"])
+            "The day's most significant UK market announcement: $RBD Reabold Resources, "
+            "Recommended All Share Offer.",
+            "$RBD Reabold Resources\nRecommended All Share Offer\nA recommended offer is likely to complete.",
+            "Analysis for 1,700+ UK companies → angloedge.com/announcements/today"])
 
     def test_posts_trimmed_to_limit(self):
         import rns_digest as d
@@ -1667,19 +1680,91 @@ class TestRnsDigest(unittest.TestCase):
         long_sentences = "First sentence is short. " + "Second sentence goes on and on " * 12 + "."
         one_long = "word " * 120
         for insight in (long_sentences, one_long):
-            post = d.build_posts([self._item(insight)], 1722, date(2026, 11, 23))[1]
+            post = d.build_posts([self._item(insight)], 1722)[1]
             self.assertLessEqual(d.x_length(post), d.POST_LIMIT)
             self.assertIn("Recommended All Share Offer", post)
-        self.assertTrue(d.build_posts([self._item(long_sentences)], 1, date(2026, 11, 23))[1]
+        self.assertTrue(d.build_posts([self._item(long_sentences)], 1)[1]
                         .endswith("First sentence is short."))
-        self.assertTrue(d.build_posts([self._item(one_long)], 1, date(2026, 11, 23))[1].endswith("…"))
-        huge = d.build_posts([self._item("x", headline="H " * 300, company="C " * 200)], 1, date(2026, 11, 23))[1]
+        self.assertTrue(d.build_posts([self._item(one_long)], 1)[1].endswith("…"))
+        huge = d.build_posts([self._item("x", headline="H " * 300, company="C " * 200)], 1)[1]
         self.assertLessEqual(d.x_length(huge), d.POST_LIMIT)
+
+    def _items(self):
+        return [dict(self._item("Reabold's recommended offer follows the October approach."), category="Offer"),
+                dict(self._item("Mobico's scheme follows its August offer.", headline="Publication of Scheme Document",
+                                company="Mobico Group"), ticker="MCG", category="Offer"),
+                dict(self._item("Genip's shares are suspended pending the fundraise.",
+                                headline="Capital Access Window", company="Genip"), ticker="GNIP",
+                     category="Capital raise")]
+
+    def test_display_name(self):
+        from export_companies import display_name
+        for raw, want in [
+                ("IRISH RESIDENTIAL PROPERTIES REIT P IRISH RESIDENTIAL PROPERTIES ORD SHS",
+                 "Irish Residential Properties REIT"),
+                ("Gana Media Group plc", "Gana Media Group"),
+                ("ProVen Growth & Income VCT", "ProVen Growth & Income VCT"),
+                ("BANK OF GEORGIA GROUP PLC", "Bank of Georgia Group"),
+                ("HSBC HOLDINGS PLC", "HSBC Holdings"),
+                ("PCI-PAL", "PCI-PAL"), ("SEGRO", "SEGRO"),
+                ("FIRST ABU DHABI BANK P.J.S.C.", "First Abu Dhabi Bank P.J.S.C."),
+                ("NEW OIL CO LTD", "New Oil"), ("", "")]:
+            self.assertEqual(display_name(raw), want, raw)
+
+    def test_items_use_display_name(self):
+        import rns_digest as d
+        from datetime import datetime as dt
+        row = {"ticker": "0QT8", "company_name": "IRISH RESIDENTIAL PROPERTIES REIT P IRISH RESIDENTIAL "
+               "PROPERTIES ORD SHS", "impact_score": 9, "headline": "Scheme update", "insight": "",
+               "category": "Offer", "_ts": dt(2026, 11, 27, 7)}
+        self.assertEqual(d.items_from_rows([row], {})[0]["company"], "Irish Residential Properties REIT")
+
+    def test_lead_is_first_post_and_fits(self):
+        import rns_digest as d
+        posts = d.build_posts(self._items(), 1722, lead="Two takeover offers advanced today.")
+        self.assertEqual(posts[0], "Two takeover offers advanced today.")
+        self.assertEqual(len(posts), 5)
+        self.assertTrue(all(d.x_length(p) <= d.POST_LIMIT for p in posts))
+        self.assertFalse(any("/10" in p for p in posts))
+
+    def test_lead_prompt_has_exact_counts(self):
+        import rns_digest as d
+        p = d.lead_prompt(self._items())
+        self.assertIn("Exact counts by category: Offer: 2, Capital raise: 1", p)
+        self.assertIn("Mobico Group (MCG) | category: Offer | title: Publication of Scheme Document", p)
+
+    def test_check_lead_accepts_supported_text(self):
+        import rns_digest as d
+        items = self._items()
+        for ok in ("Two takeover offers moved forward, at Reabold Resources and Mobico Group.",
+                   "Takeovers dominated: 2 of the 3 announcements were offers.",
+                   "\u201cMobico's scheme document was the day's main step in a deal.\u201d"):
+            self.assertIsNotNone(d.check_lead(ok, items), ok)
+
+    def test_check_lead_rejects_unsupported_text(self):
+        import rns_digest as d
+        items = self._items()
+        for bad in ("Four takeover offers landed today.",                  # more than listed
+                    "Offers worth 450m dominated the day.",                # number not in input
+                    "Takeovers dominated, led by Rio Tinto.",              # name not in input
+                    "This announcement shows a busy day for offers.",
+                    "Offers dominated. Genip suspended. Mobico moved. Reabold too.",
+                    "See angloedge.com for more.", "x " * 200, "", None):
+            self.assertIsNone(d.check_lead(bad, items), bad)
+
+    def test_write_lead_falls_back(self):
+        import rns_digest as d
+        items = self._items()
+        with patch("rns_digest.log"):
+            self.assertIsNone(d.write_lead(items, call=lambda p: "Rio Tinto bid for everyone."))
+            self.assertIsNone(d.write_lead(items, call=lambda p: None))
+        self.assertEqual(d.write_lead(items, call=lambda p: "Two offers advanced."), "Two offers advanced.")
+        self.assertTrue(d.build_posts(items, 1)[0].startswith("The day's most significant"))
 
     def test_delimiter_never_inside_a_post(self):
         import rns_digest as d
         from datetime import date
-        posts = d.build_posts([self._item("Line one\n---\nline two")], 1, date(2026, 11, 23))
+        posts = d.build_posts([self._item("Line one\n---\nline two")], 1)
         self.assertFalse(any(line.strip() == "---" for p in posts for line in p.split("\n")))
 
     def test_empty_day_has_no_posts(self):
@@ -1715,7 +1800,8 @@ class TestRnsDigest(unittest.TestCase):
         with patch.dict(os.environ, env), patch.object(d, "SENT_DIR", os.path.join(tmp, "sent")), \
              patch.object(d.db, "init_db"), patch.object(d.db, "_connect", side_effect=lambda: sqlite3.connect(path)), \
              patch("rns_digest.log"), patch("export_companies.log"):
-            rc = d.main(argv, deliver=deliver, git=lambda repo, *a: calls.append(a) or "")
+            rc = d.main(argv, deliver=deliver, git=lambda repo, *a: calls.append(a) or "",
+                        lead_call=lambda prompt: "A plc had the day's only offer.")
         out = os.path.join(repo, "src", "data", "announcements-today.json")
         data = None
         if os.path.exists(out):
@@ -1728,7 +1814,9 @@ class TestRnsDigest(unittest.TestCase):
             rc, calls, data = self._run([], tmp)
             self.assertEqual(rc, 0)
             self.assertEqual(data["items"][0]["slug"], "a-aaa")
-            self.assertEqual(len(data["posts"]), 3)
+            self.assertEqual(len(data["posts"]), 3)               # lead, item, link post
+            self.assertEqual(data["posts"][0], "A plc had the day's only offer.")
+            self.assertEqual(data["lead"], data["posts"][0])
             self.assertIn(("add", "-A", "--", "src/data/announcements-today.json"), calls)
             self.assertTrue(any(c[0] == "push" for c in calls))
             rc, calls2, _ = self._run([], tmp)                     # same content again

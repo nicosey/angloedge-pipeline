@@ -6,7 +6,7 @@ Usage:
   python3 rns_digest.py                    Write the digest into the site repo, commit and push
   python3 rns_digest.py --dry-run          Print the posts; write nothing
   python3 rns_digest.py --date 2026-11-23  Digest for another day
-  python3 rns_digest.py --top N            Number of announcements (default DIGEST_TOP, 5)
+  python3 rns_digest.py --top N            Number of announcements (default DIGEST_TOP, 3)
   python3 rns_digest.py --min-score S      Lowest score included (default DIGEST_MIN_SCORE, 7)
   python3 rns_digest.py --telegram         Also send the digest to Telegram (once per day)
 
@@ -36,10 +36,10 @@ import db
 from excluded_accounts import is_excluded
 from routine_filings import routine_type
 from config import log
-from export_companies import (DEFAULT_COMPANIES_DIR, INDEX_FILENAME, commit_and_push,
+from export_companies import (DEFAULT_COMPANIES_DIR, INDEX_FILENAME, commit_and_push, display_name,
                               parse_timestamp, read_text, serialise, write_if_changed)
 
-DIGEST_TOP = int(os.environ.get("DIGEST_TOP", "5"))
+DIGEST_TOP = int(os.environ.get("DIGEST_TOP", "3"))   # lead + 3 + link: a five-post thread
 DIGEST_MIN_SCORE = int(os.environ.get("DIGEST_MIN_SCORE", "7"))
 DIGEST_FILENAME = "announcements-today.json"
 SENT_DIR = os.path.join("output", "digest")
@@ -47,7 +47,7 @@ SENT_DIR = os.path.join("output", "digest")
 POST_LIMIT = 280
 POST_DELIMITER = "---"
 TITLE = "Today's highest-impact UK market announcements 📋"
-FOOTER = "Scored and explained, plus filing history for {n} UK companies → angloedge.com/announcements/today"
+FOOTER = "Analysis for {n} UK companies → angloedge.com/announcements/today"
 
 
 # ── selection ───────────────────────────────────────────────
@@ -161,9 +161,11 @@ def _fit(text, budget):
 
 
 def item_post(item):
-    """One post for one announcement, within POST_LIMIT."""
+    """One post for one announcement, within POST_LIMIT: who, the headline, our
+    insight. No score: a bare "9/10" means nothing to a reader who doesn't know
+    the scale, and the insight carries the weight (the site page shows scores)."""
     lead = f"${item['ticker']} {item['company']}" if item["ticker"] else item["company"]
-    lead = _fit(lead, POST_LIMIT - 8) + f" — {item['score']}/10"
+    lead = _fit(lead, POST_LIMIT // 2)
     headline = _fit(item["headline"], POST_LIMIT - x_length(lead) - 1)
     post = f"{lead}\n{headline}"
     budget = POST_LIMIT - x_length(post) - 1
@@ -175,9 +177,10 @@ def _no_delimiter_lines(post):
     return "\n".join(line for line in post.split("\n") if line.strip() != POST_DELIMITER)
 
 
-def build_posts(items, company_count, day):
-    posts = [f"{TITLE}\n{day.strftime('%a')} {day.day} {day.strftime('%B %Y')}"]
-    posts += [item_post(i) for i in items]
+def build_posts(items, company_count, lead=None):
+    """The lead post (what the day was about), one post per announcement, then the
+    link post. Every post stands alone within POST_LIMIT."""
+    posts = [lead or fallback_lead(items)] + [item_post(i) for i in items]
     posts.append(FOOTER.format(n=company_count_label(company_count)))
     posts = [_no_delimiter_lines(p) for p in posts]
     too_long = [x_length(p) for p in posts if x_length(p) > POST_LIMIT]
@@ -189,29 +192,145 @@ def build_posts(items, company_count, day):
 def items_from_rows(rows, slugs):
     return [{
         "ticker":    r["ticker"] or "",
-        "company":   r["company_name"] or r["ticker"] or "",
+        "company":   display_name(r["company_name"] or "") or r["ticker"] or "",
         "slug":      slugs.get(r["ticker"]),
         "score":     r["impact_score"],
         "headline":  display_headline(r["headline"], r["company_name"]),
         "insight":   (r["insight"] or "").strip(),
+        "category":  r.get("category") or "",
         "timestamp": r["_ts"].isoformat(timespec="seconds"),
     } for r in rows]
 
 
-def build_digest(rows, slugs, company_count, day, now=None):
+# ── lead post ───────────────────────────────────────────────
+# One or two generated sentences on what the day was about, from the selected
+# announcements only (our stored fields: company, headline, category, insight).
+# The model's text is checked; anything that fails a check is replaced by
+# fallback_lead(), which only restates the top item.
+
+LEAD_TIMEOUT = 120
+
+_LEAD_PROMPT = """\
+You are writing the opening post of a daily thread about UK stock market
+announcements. Below are today's {n} highest-impact announcements, most
+significant first. You know only what is below.
+
+{items}
+
+Exact counts by category: {counts}
+
+Write ONE or TWO short sentences, at most 200 characters in total, saying what
+today was about. If several announcements share a theme (the same kind of event,
+the same stage of a deal), name the theme and how many share it, using the exact
+counts above or by counting the announcements listed. If there is no honest common theme, say the single most significant
+thing instead (the first announcement).
+
+Rules — follow all of them:
+- Use only what is above. Never name a company, person, sector, amount, date or
+  place that does not appear above, and never describe what a company does.
+- Never say anything about markets, prices, investors' mood or the wider economy.
+- Only use a number to count the announcements listed above, and count carefully.
+- Do not guess outcomes, reasons or terms that are not stated above.
+- Do not start with "Today's announcements" or "This"; no hashtags, no emoji, no
+  links, no quotation marks.
+
+Reply with the sentences only."""
+
+_NUMBER_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+                 "seven": 7, "eight": 8, "nine": 9, "ten": 10, "single": 1, "both": 2}
+_LEAD_ALWAYS_OK = {"uk", "i"}
+_LEAD_BANNED_RE = re.compile(r"https?://|www\.|#\w|\bthis (announcement|headline|filing)\b"
+                             r"|\b(headline|the title)\b", re.I)
+
+
+def _category_counts(items):
+    counts = {}
+    for i in items:
+        c = i.get("category") or "Uncategorised"
+        counts[c] = counts.get(c, 0) + 1
+    return counts
+
+
+def lead_prompt(items):
+    lines = []
+    for n, i in enumerate(items, 1):
+        who = f"{i['company']} ({i['ticker']})" if i["ticker"] else i["company"]
+        lines.append(f"{n}. {who} | category: {i.get('category') or 'Uncategorised'} | "
+                     f"title: {i['headline']}\n   note: {i['insight'] or '(none)'}")
+    counts = ", ".join(f"{c}: {k}" for c, k in sorted(_category_counts(items).items(),
+                                                       key=lambda x: (-x[1], x[0])))
+    return _LEAD_PROMPT.format(n=len(items), items="\n".join(lines), counts=counts)
+
+
+def check_lead(text, items):
+    """The cleaned lead, or None if it breaks a rule we can check mechanically."""
+    if not text:
+        return None
+    text = re.sub(r"\s+", " ", text).strip().strip('"\'“”‘’').strip()
+    if not text or x_length(text) > 240 or _LEAD_BANNED_RE.search(text) or _URL_RE.search(text):
+        return None
+    if len(re.findall(r"[.!?](?:\s|$)", text)) > 2:
+        return None
+    source = " ".join(f"{i['company']} {i['ticker']} {i['headline']} {i['insight']} "
+                      f"{i.get('category') or ''}" for i in items).lower()
+    allowed = set(range(1, len(items) + 1))          # a count of the listed announcements
+    for d in re.findall(r"\d+(?:[.,]\d+)?", text):
+        if d.lower() not in source and not (d.isdigit() and int(d) in allowed):
+            return None
+    for w in re.findall(r"[a-z]+", text.lower()):
+        if w in _NUMBER_WORDS and _NUMBER_WORDS[w] not in allowed and w not in source:
+            return None
+    # Capitalised words mid-sentence are names: each must come from the input.
+    for m in re.finditer(r"(?<![.!?]\s)\b([A-Z][\w&'’-]*)", text):
+        if m.start() == 0 or m.group(1).lower() in _LEAD_ALWAYS_OK:
+            continue
+        if re.sub(r"['’]s$", "", m.group(1).lower()) not in source:
+            return None
+    return text
+
+
+def fallback_lead(items):
+    """Honest without a model: the day's top-scored announcement."""
+    if not items:
+        return ""
+    top = items[0]
+    who = f"${top['ticker']} {top['company']}" if top["ticker"] else top["company"]
+    return _fit(f"The day's most significant UK market announcement: {who}, {top['headline']}.",
+                POST_LIMIT)
+
+
+def write_lead(items, call=None):
+    """Generated lead, or None (the caller then uses fallback_lead)."""
+    if not items:
+        return None
+    if call is None:
+        import ai
+        from config import OLLAMA_ENRICH_MODEL
+        call = lambda prompt: ai._ollama_call(prompt, max_tokens=120, model=OLLAMA_ENRICH_MODEL,
+                                              timeout=LEAD_TIMEOUT)
+    text = call(lead_prompt(items))
+    lead = check_lead(text, items)
+    if text and not lead:
+        log(f"  ⚠ Lead post rejected, using the top item instead: {text!r}")
+    return lead
+
+
+def build_digest(rows, slugs, company_count, day, now=None, lead=None):
     items = items_from_rows(rows, slugs)
+    posts = build_posts(items, company_count, lead) if items else []
     return {
         "date":         day.isoformat(),
         "generated_at": (now or datetime.now()).isoformat(timespec="seconds"),
+        "lead":         posts[0] if posts else None,
         "items":        items,
-        "posts":        build_posts(items, company_count, day) if items else [],
+        "posts":        posts,
     }
 
 
 def format_telegram(digest):
     """The full digest as one Telegram HTML message (insights untrimmed)."""
     e = lambda t: html.escape(t, quote=False)       # Telegram HTML: only &, <, >
-    parts = [e(TITLE)]
+    parts = [e(TITLE) + (f"\n{e(digest['lead'])}" if digest.get("lead") else "")]
     for i in digest["items"]:
         lead = f"${e(i['ticker'])} {e(i['company'])}" if i["ticker"] else e(i["company"])
         block = [f"{lead} — {i['score']}/10", e(i["headline"])]
@@ -320,7 +439,7 @@ def send_telegram(digest, day, deliver=None):
     return True
 
 
-def main(argv, deliver=None, git=None):
+def main(argv, deliver=None, git=None, lead_call=None):
     opts = parse_args(argv)
     day = opts["day"]
     repo_path = os.environ.get("GITHUB_REPO_PATH", "")
@@ -331,7 +450,7 @@ def main(argv, deliver=None, git=None):
         return 1
     import alerts
     try:
-        rc = _run(opts, repo_path, companies_rel, branch, deliver, git)
+        rc = _run(opts, repo_path, companies_rel, branch, deliver, git, lead_call)
     except Exception as e:       # any failure: the site would silently go stale
         log(f"❌ Digest publish failed: {e}")
         if not opts["dry_run"]:
@@ -342,7 +461,7 @@ def main(argv, deliver=None, git=None):
     return rc
 
 
-def _run(opts, repo_path, companies_rel, branch, deliver, git):
+def _run(opts, repo_path, companies_rel, branch, deliver, git, lead_call=None):
     import site_repo
     day = opts["day"]
     paths = site_paths(repo_path, companies_rel)
@@ -358,7 +477,9 @@ def _run(opts, repo_path, companies_rel, branch, deliver, git):
     finally:
         con.close()
 
-    digest = build_digest(rows, slugs, count, day)
+    items = items_from_rows(rows, slugs)
+    lead = write_lead(items, call=lead_call)
+    digest = build_digest(rows, slugs, count, day, lead=lead)
     log(f"📋 Digest for {day}: {len(digest['items'])} announcement(s) scored {opts['min_score']}+")
     for p in digest["posts"]:
         log(f"\n[{x_length(p)}/{POST_LIMIT}]\n{p}")

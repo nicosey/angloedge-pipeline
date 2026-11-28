@@ -86,7 +86,8 @@ def slugify(text):
 def slug_name(company_name):
     """Company name with trailing share-class and legal-form tokens removed.
 
-    Used only for the slug; the display name is never altered. Strips trailing
+    Used for the slug, and by display_name() for posts; the company pages'
+    display name is never altered. Strips trailing
     parenthesised groups ('(DI)', '(Publ)'), then trailing tokens from
     SLUG_STRIP_TOKENS / nominal values ('0.1p', 'GBP0.01'), and a class letter
     ('A', 'B') when it sits next to share-class notation. Never strips to empty.
@@ -101,6 +102,49 @@ def slug_name(company_name):
     tokens = _strip_trailing(name.split())
     tokens = _drop_repeated_short_name(tokens)
     return " ".join(tokens)
+
+
+# Words kept in capitals when an all-caps name is re-cased for display.
+DISPLAY_ACRONYMS = {"REIT", "VCT", "UK", "US", "USA", "ETF", "ETC", "AIM", "PLC", "UKCM",
+                    "II", "III", "IV", "PRS", "ESG", "SPAC", "AI", "IT", "PE", "UCITS"}
+_DISPLAY_SMALL_WORDS = {"and", "of", "the", "for", "in", "on", "de", "la", "&"}
+# Words of up to three letters stay capitals as initials ('PCI', 'TMS') unless they
+# have two vowels ('ABU', 'AIR') or are one of these common words.
+_DISPLAY_SHORT_WORDS = {"co", "the", "and", "for", "oil", "gas", "new", "sky", "top", "big", "art",
+                        "car", "red", "sun", "fox", "web", "pay", "net", "bay", "man", "hut"}
+
+
+def display_name(company_name):
+    """Readable company name for posts: the slug's cleaning (share-class notation,
+    trailing legal form, duplicated short name) plus re-casing of all-caps names.
+    'IRISH RESIDENTIAL PROPERTIES REIT P IRISH RESIDENTIAL PROPERTIES ORD SHS'
+    -> 'Irish Residential Properties REIT'. Mixed-case names keep their casing."""
+    name = re.sub(r"\s+p\.l\.c\.?$", "", slug_name(company_name), flags=re.I)
+    letters = [c for c in name if c.isalpha()]
+    words = name.split()
+    if not letters or not all(c.isupper() for c in letters) or len(words) == 1:
+        return name                          # mixed case, or a one-word brand ('SEGRO')
+    out = []
+    for i, w in enumerate(words):
+        if i and w.lower() in _DISPLAY_SMALL_WORDS:
+            out.append(w.lower())
+        else:
+            out.append("-".join(_display_word(p) for p in w.split("-")))
+    return " ".join(out)
+
+
+def _display_word(w):
+    lead, core, _ = re.match(r"^([^\w]*)(.*?)([^\w.]*)$", w).groups()
+    if not core:
+        return w
+    core = core.rstrip(".") if not re.fullmatch(r"(?:[A-Z]\.)+[A-Z]?\.?", core) else core
+    tail = w[len(lead) + len(core):]
+    if (core.upper() in DISPLAY_ACRONYMS or re.fullmatch(r"(?:[A-Z]\.)+[A-Z]?\.?", core)
+            or (core.isalpha() and not re.search(r"[AEIOUY]", core))
+            or (core.isalpha() and len(core) <= 3 and core.lower() not in _DISPLAY_SHORT_WORDS
+                and len(re.findall(r"[AEIOU]", core)) < 2)):
+        return w                             # acronym, initials ('P.J.S.C.'), 'HSBC', 'PCI'
+    return lead + core[:1].upper() + core[1:].lower() + tail
 
 
 def _norm_token(t):
