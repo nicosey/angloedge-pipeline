@@ -13,6 +13,9 @@ Usage:
   python3 enrich_backlog.py --workers N  Concurrent model calls (default ENRICH_WORKERS, 1). Needs
                                          Ollama started with OLLAMA_NUM_PARALLEL >= N; measure first
                                          with: python3 enrich_diagnostics.py --throughput
+  python3 enrich_backlog.py --skip-sample-check
+                                         Re-enrich older-prompt rows without an approved sample
+                                         audit (see below). Don't.
   python3 enrich_backlog.py --clear-routine [--dry-run]
                                          Only clear the enrichment on rows that a newer
                                          routine_filings pattern now classes as routine (any time
@@ -24,6 +27,13 @@ became routine after enrichment keep what they have), ai.enrich_rns_with_llm
 (with each company's earlier announcements as context) and db.update_rns_enrichment,
 which stamps the current version. Newest first. A re-enriched row keeps its old
 enrichment until the new one is saved, so a failed call loses nothing.
+
+Sample gate: rows enriched under an older prompt are re-enriched only when
+audits/ holds an approved sample audit for the current prompt version
+(enrich_diagnostics.py --sample-audit, hand-read, then "approved": true). Without
+one, the run enriches only never-enriched rows and says why. A bulk
+re-enrichment takes ~11 hours; each of the last three found its next problem
+only afterwards, so the sample comes first.
 
 Telegram guard: before any enrichment, every eligible row older than
 GUARD_AGE_HOURS (or with an unparseable timestamp) that has never been sent gets
@@ -55,20 +65,34 @@ MAX_CONSECUTIVE_FAILURES = 20     # model down or unparseable output: stop
 ENRICH_WORKERS = int(os.environ.get("ENRICH_WORKERS", "1"))
 
 
-def eligible_rows(con):
+def eligible_rows(con, include_stale=True):
     """Rows to (re-)enrich: rns_number, timestamp, category, telegram_published_at, stale."""
     con.create_function("routine_type", 2, db.routine_type, deterministic=True)
     con.create_function("excluded_account", 2, db.excluded_sql, deterministic=True)
     cur = con.execute(
         "SELECT rns_number, timestamp, category, telegram_published_at, "
         "       impact_score IS NOT NULL FROM rns_announcements "
-        f"WHERE {db.ENRICH_WORK_SQL} OR {db.STALE_ENRICHMENT_SQL}", (db.RNS_PROMPT_VERSION,))
+        + (f"WHERE {db.ENRICH_WORK_SQL} OR {db.STALE_ENRICHMENT_SQL}" if include_stale
+           else f"WHERE {db.ENRICH_WORK_SQL}"),
+        (db.RNS_PROMPT_VERSION,) if include_stale else ())
     return [dict(zip(("rns_number", "timestamp", "category", "telegram_published_at", "stale"), r))
             for r in cur.fetchall()]
 
 
-def _get_work(limit, skip):
-    return db.get_unenriched_rns(limit=limit, skip=skip, include_stale=True)
+def _get_work(limit, skip, include_stale=True):
+    return db.get_unenriched_rns(limit=limit, skip=skip, include_stale=include_stale)
+
+
+def stale_allowed(skip_check=False):
+    """(allowed, reason): may this run re-enrich older-prompt rows?"""
+    if skip_check:
+        return True, "--skip-sample-check"
+    from enrich_diagnostics import approved_sample
+    path = approved_sample(db.RNS_PROMPT_VERSION)
+    if path:
+        return True, f"approved sample {os.path.basename(path)}"
+    return False, (f"no approved sample audit for prompt v{db.RNS_PROMPT_VERSION} in audits/ — run "
+                   "enrich_diagnostics.py --sample-audit first; only never-enriched rows this run")
 
 
 def rows_to_guard(rows, now):
@@ -102,9 +126,10 @@ def _run_batch(batch, enrich_fn, pool):
     return out
 
 
-def enrich(limit=None, force=False, now=datetime.now, get=None, enrich_fn=None, save=None, workers=1):
+def enrich(limit=None, force=False, now=datetime.now, get=None, enrich_fn=None, save=None, workers=1,
+           include_stale=True):
     """Enrich newest-first in batches; returns a Counter of outcomes."""
-    get = get or _get_work
+    get = get or (lambda limit, skip: _get_work(limit, skip, include_stale))
     enrich_fn = enrich_fn or ai.enrich_rns_with_llm
     save = save or db.update_rns_enrichment
     batch_size = max(BATCH_SIZE, workers * 4)
@@ -182,9 +207,11 @@ def main(argv):
     db.init_db()
     n = db.clear_routine_enrichment(dry_run=dry_run)
     log(f"🧹 Enriched rows now routine: {n} " + ("would be cleared" if dry_run else "cleared"))
+    include_stale, why = stale_allowed("--skip-sample-check" in argv)
+    log(("✅ Re-enriching older-prompt rows: " if include_stale else "⏸  Not re-enriching: ") + why)
     con = db._connect()
     try:
-        rows = eligible_rows(con)
+        rows = eligible_rows(con, include_stale)
         guard = rows_to_guard(rows, datetime.now())
         by_cat = Counter((r["category"] or "(none)") for r in rows)
         stale = sum(1 for r in rows if r["stale"])
@@ -204,7 +231,7 @@ def main(argv):
         con.close()
 
     log(f"⚙️  {workers} worker(s)")
-    counts = enrich(limit=limit, force=force, workers=workers)
+    counts = enrich(limit=limit, force=force, workers=workers, include_stale=include_stale)
     log("")
     log(f"Enriched: {counts['enriched']}")
     log(f"Failed:   {counts['failed']}  (left unenriched; retried on the next run)")
@@ -213,7 +240,7 @@ def main(argv):
         log("Scores:   " + "  ".join(f"{s}:{n}" for s, n in sorted(scores.items(), key=lambda x: int(x[0]))))
     con = db._connect()
     try:
-        log(f"Remaining: {len(eligible_rows(con))}")
+        log(f"Remaining: {len(eligible_rows(con, include_stale))}")
     finally:
         con.close()
     return 0

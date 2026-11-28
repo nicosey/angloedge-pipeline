@@ -35,6 +35,24 @@ Usage:
       judge's label and reason, and an empty "human_label" for a manual read.
       Reads the DB only.
 
+  python3 enrich_diagnostics.py --sample-audit [--n 100] [--seed 11] [--days 5] [--workers 1]
+      The gate before any bulk re-enrichment. Re-enrich N already-enriched rows with
+      the CURRENT prompt through the live path (company history, same model call),
+      writing nothing to the DB, and audit the results before the ~11-hour bulk run:
+        fabrication   the model judge's labels plus the outside-term heuristic
+        formulaic     ai.is_formulaic (stock openings, category definitions,
+                      "Shareholders should monitor…" closing advice)
+        separation    the new score spread, the mean new score per old score band,
+                      and for each of the last DAYS weekdays the day's leading
+                      candidates re-scored: do the top 5 still differ, or are they
+                      all 9s?
+      The sample is stratified on the stored score (a quarter each from 1-4, 5-6,
+      7-8, 9-10) so the high end is well covered. Writes
+      output/audit/insights_v<version>_sample_<date>.json with every row and an
+      empty "human_label", and "approved": false. After the hand read, copy it to
+      audits/ with "approved": true; enrich_backlog.py re-enriches older-prompt
+      rows only when such a sheet exists for the current prompt version.
+
   python3 enrich_diagnostics.py --audit-calibrate
       Run the same judge over the baseline's 50 hand-labelled rows and report how
       often it agrees with the hand labels — how far to trust --audit's numbers.
@@ -400,6 +418,217 @@ def audit(con, n, seed, judge_fn=judge, out_dir=AUDIT_DIR, today=None):
     return rows
 
 
+# ── sample audit: the gate before a bulk re-enrichment ─────
+
+SAMPLE_BANDS = ((1, 4), (5, 6), (7, 8), (9, 10))
+DAY_TOP = 5               # the digest's candidates per day that must still be told apart
+DAY_CANDIDATES = 12       # stored 7+ rows re-scored per day (one per company)
+# Automatic checks, printed as PASS/CHECK. They are a first pass: the hand read of
+# the sheet decides whether the sample is clean.
+GATE_MAX_UNSUPPORTED = 0.02
+GATE_MAX_FORMULAIC = 0.02
+GATE_MAX_PARSE_FAILURES = 0.02
+GATE_MAX_TIED_DAYS = 1    # days whose top 5 all share one score
+GATE_MIN_BAND_STEP = 0.5  # mean new score must rise by this much from each old band to the next
+SAMPLE_KEYS = ("rns_number", "timestamp", "company_name", "ticker", "headline", "category", "url",
+               "impact_score", "insight", "enrichment_version")
+
+
+def _eligible_enriched(con):
+    rows = [dict(zip(SAMPLE_KEYS, r)) for r in con.execute(
+        f"SELECT {', '.join(SAMPLE_KEYS)} FROM rns_announcements "
+        "WHERE impact_score IS NOT NULL AND insight IS NOT NULL AND insight != '' ORDER BY rns_number")]
+    return [r for r in rows if not db.routine_type(r["headline"], r["category"])
+            and not db.excluded_sql(r["ticker"], r["url"])]
+
+
+def stratified_sample(rows, n, seed):
+    """n rows, as even as possible across SAMPLE_BANDS of the stored score."""
+    rng = random.Random(seed)
+    bands = [[r for r in rows if lo <= r["impact_score"] <= hi] for lo, hi in SAMPLE_BANDS]
+    for b in bands:
+        rng.shuffle(b)
+    picked, want = [], n // len(bands)
+    for b in bands:
+        picked += b[:want]
+    rest = [r for b in bands for r in b[want:]]
+    rng.shuffle(rest)
+    picked += rest[:n - len(picked)]
+    return picked
+
+
+def day_candidates(rows, days, per_day=DAY_CANDIDATES):
+    """{date: rows} for the last `days` weekdays with at least DAY_TOP stored 7+ rows:
+    each day's highest stored scores, one row per company (as the digest picks)."""
+    from export_companies import parse_timestamp
+    by_day = {}
+    for r in rows:
+        ts = parse_timestamp(r["timestamp"])
+        if ts is None or r["impact_score"] < 7 or ts.weekday() >= 5:
+            continue
+        by_day.setdefault(ts.date(), []).append(r)
+    out = {}
+    for day in sorted(by_day, reverse=True):
+        seen, picked = set(), []
+        for r in sorted(by_day[day], key=lambda r: -r["impact_score"]):
+            key = (r["ticker"] or r["company_name"] or "").upper()
+            if key not in seen:
+                seen.add(key)
+                picked.append(r)
+        if len(picked) >= DAY_TOP:
+            out[day.isoformat()] = picked[:per_day]
+        if len(out) == days:
+            break
+    return out
+
+
+def _reenrich(rows, con, workers, enrich_fn):
+    """Attach history (on this thread), then the live enrichment call per row."""
+    cache = {}
+    for r in rows:
+        r["history"] = db.company_history(con, r["ticker"], r["timestamp"], r["rns_number"], cache=cache)
+
+    def one(r):
+        ann = {**r, "category": r["category"] or db.PROMPT_CATEGORY_FOR_BLANK}
+        got = dict(enrich_fn([ann]))
+        return got.get(r["rns_number"])
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(one, rows))
+    else:
+        results = [one(r) for r in rows]
+    for r, e in zip(rows, results):
+        r["new_score"] = e["impact_score"] if e else None
+        r["new_insight"] = e["insight"] if e else None
+    return rows
+
+
+def separation(rows, day_rows):
+    """Score-separation numbers from re-scored rows."""
+    scored = [r for r in rows if r["new_score"] is not None]
+    by_band = {}
+    for lo, hi in SAMPLE_BANDS:
+        vals = [r["new_score"] for r in scored if lo <= r["impact_score"] <= hi]
+        by_band[f"{lo}-{hi}"] = round(st.mean(vals), 2) if vals else None
+    days = {}
+    for day, rs in day_rows.items():
+        top = sorted((r["new_score"] for r in rs if r["new_score"] is not None), reverse=True)[:DAY_TOP]
+        days[day] = {"top": top, "distinct": len(set(top)), "nines": sum(s >= 9 for s in top),
+                     "spread": (top[0] - top[-1]) if top else None}
+    return {"new_scores": dict(sorted(Counter(r["new_score"] for r in scored).items())),
+            "share_9_10": round(sum(r["new_score"] >= 9 for r in scored) / max(len(scored), 1), 3),
+            "mean_new_by_old_band": by_band, "days": days}
+
+
+def gate_checks(rows, sep):
+    """[(name, passed, detail)] — the automatic first pass."""
+    n = len(rows)
+    done = [r for r in rows if r["new_score"] is not None]
+    fails = n - len(done)
+    unsupported = sum(r.get("judge_label") == "unsupported" for r in done)
+    formulaic = sum(bool(r.get("formulaic")) for r in done)
+    tied = [d for d, v in sep["days"].items() if v["top"] and v["distinct"] == 1]
+    means = [m for m in sep["mean_new_by_old_band"].values() if m is not None]
+    steps = [b - a for a, b in zip(means, means[1:])]
+    k = max(len(done), 1)
+    return [
+        ("parse failures", fails <= GATE_MAX_PARSE_FAILURES * n, f"{fails}/{n}"),
+        ("unsupported (judge)", unsupported <= GATE_MAX_UNSUPPORTED * k, f"{unsupported}/{len(done)}"),
+        ("formulaic", formulaic <= GATE_MAX_FORMULAIC * k, f"{formulaic}/{len(done)}"),
+        ("days with an all-equal top 5", len(tied) <= GATE_MAX_TIED_DAYS,
+         f"{len(tied)}/{len(sep['days'])}" + (f" ({', '.join(tied)})" if tied else "")),
+        ("score rises with old band", bool(steps) and min(steps) >= GATE_MIN_BAND_STEP,
+         " → ".join(f"{m:.1f}" for m in means)),
+    ]
+
+
+def sample_audit(con, n=100, seed=11, days=5, workers=1, enrich_fn=None, judge_fn=judge,
+                 out_dir=AUDIT_DIR, today=None):
+    version = ai.RNS_PROMPT_VERSION
+    enrich_fn = enrich_fn or ai.enrich_rns_with_llm
+    pool = _eligible_enriched(con)
+    rows = stratified_sample(pool, n, seed)
+    if not rows:
+        log("No enriched rows to sample.")
+        return None
+    sample_ids = {r["rns_number"] for r in rows}
+    day_rows = day_candidates(pool, days)
+    extra = [dict(r) for rs in day_rows.values() for r in rs if r["rns_number"] not in sample_ids]
+    log(f"Sample audit, prompt v{version} on {OLLAMA_ENRICH_MODEL}: {len(rows)} stratified rows "
+        f"(seed {seed}) + {len(extra)} day-top rows over {len(day_rows)} weekdays. Nothing is written "
+        "to the DB.\n")
+    started = time.monotonic()
+    _reenrich(rows + extra, con, workers, enrich_fn)
+    per_row = (time.monotonic() - started) / max(len(rows) + len(extra), 1)
+    rescored = {r["rns_number"]: r for r in rows + extra}
+    day_rows = {d: [rescored[r["rns_number"]] for r in rs] for d, rs in day_rows.items()}
+
+    for i, r in enumerate(rows, 1):
+        source = " ".join([r["company_name"] or "", r["ticker"] or "", r["headline"]]
+                          + [h["headline"] for h in r["history"]])
+        r["formulaic"] = ai.is_formulaic(r["new_insight"]) if r["new_insight"] else None
+        r["outside_terms"] = outside_terms(r["new_insight"] or "", source)
+        if r["new_insight"]:
+            r["judge_label"], r["judge_reason"] = judge_fn({**r, "insight": r["new_insight"]})
+        else:
+            r["judge_label"], r["judge_reason"] = None, "no parseable enrichment"
+        r["human_label"] = ""
+        log(f"[{i}/{len(rows)}] old {r['impact_score']:>2} → new {r['new_score'] if r['new_score'] is not None else '—':>2}"
+            f"  {r['judge_label'] or 'UNPARSED':>11}{'  FORMULAIC' if r['formulaic'] else ''}"
+            f"  {r['company_name']} — {r['headline']}")
+        log(f"              {r['new_insight']}")
+        if r["judge_label"] not in (None, "clean") and r["judge_reason"]:
+            log(f"              ↳ {r['judge_reason']}")
+        if r["outside_terms"]:
+            log(f"              outside terms: {r['outside_terms']}")
+
+    sep = separation(rows, day_rows)
+    checks = gate_checks(rows, sep)
+    log("")
+    log(f"Judge labels: {breakdown([r['judge_label'] for r in rows])}  "
+        "(v1 hand baseline 22% / 16% / 62%; the judge is the model itself — trust the hand read)")
+    log(f"Outside-term heuristic: {sum(bool(r['outside_terms']) for r in rows)}/{len(rows)} flagged")
+    log(f"New scores: {sep['new_scores']}  (9-10: {sep['share_9_10']:.0%} of a sample stratified "
+        "on stored score)")
+    log("Mean new score by stored band: " + ", ".join(f"{b}: {m}" for b, m in sep["mean_new_by_old_band"].items()))
+    for d, v in sep["days"].items():
+        log(f"  {d}: top {DAY_TOP} new scores {v['top']}  ({v['distinct']} distinct, {v['nines']} at 9+)")
+    log("")
+    for name, ok, detail in checks:
+        log(f"  {'PASS ' if ok else 'CHECK'}  {name}: {detail}")
+    log(f"\n{per_row:.1f}s per row at {workers} worker(s). Automatic checks are a first pass; the "
+        "bulk run waits for the hand read and \"approved\": true in a copy under audits/.")
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, f"insights_v{version}_sample_{(today or datetime.now()).strftime('%Y-%m-%d')}.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"prompt_version": version, "kind": "sample", "seed": seed, "population": len(pool),
+                   "model": OLLAMA_ENRICH_MODEL, "separation": sep,
+                   "checks": [{"name": c, "passed": ok, "detail": d} for c, ok, d in checks],
+                   "approved": False, "rows": rows,
+                   "day_rows": {d: [{k: r.get(k) for k in ("rns_number", "company_name", "headline",
+                                                         "impact_score", "new_score", "new_insight")}
+                                    for r in rs] for d, rs in day_rows.items()}},
+                  f, indent=2, ensure_ascii=False, default=str)
+    log(f"Sheet: {path}")
+    return {"rows": rows, "separation": sep, "checks": checks, "path": path}
+
+
+def approved_sample(version=None, audits_dir=None):
+    """Path of an approved sample sheet for `version` under audits/, or None."""
+    import glob
+    version = version or ai.RNS_PROMPT_VERSION
+    audits_dir = audits_dir or os.path.dirname(BASELINE_PATH)
+    for path in sorted(glob.glob(os.path.join(audits_dir, f"insights_v{version}_sample_*.json"))):
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if data.get("approved") is True and data.get("prompt_version") == version:
+            return path
+    return None
+
+
 def audit_calibrate(judge_fn=judge):
     baseline = load_baseline()
     rows = baseline["rows"]
@@ -437,16 +666,18 @@ def main(argv):
             compare_category(con, opt("--n", 20), opt("--repeats", 2), opt("--seed", 1))
         if "--compare-prompt" in argv:
             compare_prompt(con, opt("--n", 30), opt("--seed", 1))
-        if "--throughput" in argv:
+        if "--throughput" in argv and "--sample-audit" not in argv:
             ws = [int(x) for x in (argv[argv.index("--workers") + 1].split(",")
                                    if "--workers" in argv else ["1", "2", "3", "4"])]
             throughput(con, ws, opt("--n", 24))
         if "--audit" in argv:
             audit(con, opt("--n", 50), opt("--seed", 11))
+        if "--sample-audit" in argv:
+            sample_audit(con, opt("--n", 100), opt("--seed", 11), opt("--days", 5), opt("--workers", 1))
         if "--audit-calibrate" in argv:
             audit_calibrate()
         if not {"--rate", "--compare-category", "--compare-prompt", "--throughput", "--audit",
-                "--audit-calibrate"} & set(argv):
+                "--sample-audit", "--audit-calibrate"} & set(argv):
             print(__doc__)
     finally:
         con.close()

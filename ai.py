@@ -286,7 +286,7 @@ _MOCK_NARRATIVE = (
 
 # Bump when the enrichment prompt or scoring changes: rows enriched under an
 # older version are re-enriched by enrich_backlog.py (column enrichment_version).
-RNS_PROMPT_VERSION = 3
+RNS_PROMPT_VERSION = 4    # v4: no "Shareholders should monitor…" closing advice
 
 # Company history given with each announcement (v3): the company's previous
 # non-routine announcements, as date + headline only — never our own earlier
@@ -336,8 +336,12 @@ Rules for the insight — follow all of them:
   Use what is above: the amounts, names and terms in the title, and how it fits the
   earlier announcements (the next step in a sequence, a repeat, a change of course, the
   first such filing in the past year). Never explain what a category of announcement
-  generally means. If nothing specific can be said, write one short plain sentence on
-  what shareholders should watch for next.
+  generally means. If nothing specific can be said, one short plain sentence on what
+  happened is enough.
+- Never end with advice or a to-do for readers: no "Shareholders should monitor",
+  "Investors should watch", "should await" or "will want to track". If the next step
+  is known from what is above (a court hearing, a vote, a completion date), state it
+  as a fact: "The scheme now goes to a court hearing."
 
 key_themes: 1-3 short generic tags (for example "M&A", "Capital raise", "Governance",
 "Results"). No names that are not above.
@@ -359,11 +363,14 @@ Scoring guide — how much the announcement could matter to the company's shareh
 _FORMULAIC_RE = re.compile(
     r"^\s*(this|the)\s+(announcement|headline|filing|news|update|release)\b"
     r"|^\s*this\s+(signifies|indicates|suggests|means)\b"
-    r"|\b(typically|generally|usually)\s+(signifies|indicates|signals|means|suggests)\b", re.I)
+    r"|\b(typically|generally|usually)\s+(signifies|indicates|signals|means|suggests)\b"
+    r"|\b(shareholders|investors)\s+(should|will want to|may want to|must|need to)\s+"
+    r"(monitor|watch|await|look|track|keep)\b", re.I)
 
 
 def is_formulaic(insight):
-    """True for the stock openings and category-definition phrasing the prompt forbids
+    """True for the stock openings, category-definition phrasing and closing advice
+    ("Shareholders should monitor…") the prompt forbids
     (measured by enrich_diagnostics.py; the insight is never rewritten)."""
     return bool(_FORMULAIC_RE.search(insight or ""))
 

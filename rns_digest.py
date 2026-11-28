@@ -36,7 +36,7 @@ import db
 from excluded_accounts import is_excluded
 from routine_filings import routine_type
 from config import log
-from export_companies import (DEFAULT_COMPANIES_DIR, INDEX_FILENAME, commit_and_push, display_name,
+from export_companies import (DEFAULT_COMPANIES_DIR, INDEX_FILENAME, clean_insight, commit_and_push, display_name,
                               parse_timestamp, read_text, serialise, write_if_changed)
 
 DIGEST_TOP = int(os.environ.get("DIGEST_TOP", "3"))   # lead + 3 + link: a five-post thread
@@ -178,9 +178,9 @@ def _no_delimiter_lines(post):
 
 
 def build_posts(items, company_count, lead=None):
-    """The lead post (what the day was about), one post per announcement, then the
-    link post. Every post stands alone within POST_LIMIT."""
-    posts = [lead or fallback_lead(items)] + [item_post(i) for i in items]
+    """The lead post (what the day was about) if there is one, one post per
+    announcement, then the link post. Every post stands alone within POST_LIMIT."""
+    posts = ([lead] if lead else []) + [item_post(i) for i in items]
     posts.append(FOOTER.format(n=company_count_label(company_count)))
     posts = [_no_delimiter_lines(p) for p in posts]
     too_long = [x_length(p) for p in posts if x_length(p) > POST_LIMIT]
@@ -196,7 +196,7 @@ def items_from_rows(rows, slugs):
         "slug":      slugs.get(r["ticker"]),
         "score":     r["impact_score"],
         "headline":  display_headline(r["headline"], r["company_name"]),
-        "insight":   (r["insight"] or "").strip(),
+        "insight":   clean_insight(r["insight"]),
         "category":  r.get("category") or "",
         "timestamp": r["_ts"].isoformat(timespec="seconds"),
     } for r in rows]
@@ -204,62 +204,82 @@ def items_from_rows(rows, slugs):
 
 # ── lead post ───────────────────────────────────────────────
 # One or two generated sentences on what the day was about, from the selected
-# announcements only (our stored fields: company, headline, category, insight).
-# The model's text is checked; anything that fails a check is replaced by
-# fallback_lead(), which only restates the top item.
+# announcements only (company, headline, insight; no internal category labels,
+# which the model would echo). The model first names the larger event each
+# announcement is a step in, then writes the lead from what they share. The text
+# is checked mechanically; if it fails, the thread has no lead post at all
+# (restating the top item would only duplicate the next post).
 
 LEAD_TIMEOUT = 120
 
 _LEAD_PROMPT = """\
 You are writing the opening post of a daily thread about UK stock market
-announcements. Below are today's {n} highest-impact announcements, most
-significant first. You know only what is below.
+announcements. Below are today's {n} highest-impact announcements. You know only
+what is below.
 
 {items}
 
-Exact counts by category: {counts}
+Step 1. For each announcement, decide what larger event it is a step in, in two to
+four plain words: for example "takeover", "fundraise", "share suspension",
+"board change", "results", "strategic review", "merger". Announcements about a
+scheme document, Rule 15 proposals, court meetings or sanction, regulatory
+conditions for a deal, an offer, or a delisting after an offer are all steps in a
+takeover.
 
-Write ONE or TWO short sentences, at most 200 characters in total, saying what
-today was about. If several announcements share a theme (the same kind of event,
-the same stage of a deal), name the theme and how many share it, using the exact
-counts above or by counting the announcements listed. If there is no honest common theme, say the single most significant
-thing instead (the first announcement).
+Step 2. Write the lead: ONE or TWO short sentences, at most 200 characters, about
+what the announcements have in common as events. Do not summarise them one by one.
+If two or more are steps in the same kind of event, say how many and what is
+happening, for example "Three UK takeovers advanced today." or "Two takeovers moved
+forward while a third company suspended its shares for a fundraise." If they share
+nothing, say what the most important single event of the day was.
 
-Rules — follow all of them:
+Rules for the lead — follow all of them:
 - Use only what is above. Never name a company, person, sector, amount, date or
   place that does not appear above, and never describe what a company does.
-- Never say anything about markets, prices, investors' mood or the wider economy.
-- Only use a number to count the announcements listed above, and count carefully.
+- Never mention markets, prices, investors' mood or the wider economy.
+- The only numbers allowed are counts of the announcements above; count carefully.
 - Do not guess outcomes, reasons or terms that are not stated above.
-- Do not start with "Today's announcements" or "This"; no hashtags, no emoji, no
-  links, no quotation marks.
+- Never mention scores, ratings, categories, notes, filings being routine or
+  uncategorised, or anything about how this list was made.
+- Do not start with "Today's announcements" or "This"; no hashtags, emoji, links or
+  quotation marks.
 
-Reply with the sentences only."""
+Respond with ONLY a JSON object, no markdown:
+{{"events": ["<event for announcement 1>", ...], "lead": "<the lead>"}}"""
 
 _NUMBER_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
                  "seven": 7, "eight": 8, "nine": 9, "ten": 10, "single": 1, "both": 2}
 _LEAD_ALWAYS_OK = {"uk", "i"}
 _LEAD_BANNED_RE = re.compile(r"https?://|www\.|#\w|\bthis (announcement|headline|filing)\b"
                              r"|\b(headline|the title)\b", re.I)
-
-
-def _category_counts(items):
-    counts = {}
-    for i in items:
-        c = i.get("category") or "Uncategorised"
-        counts[c] = counts.get(c, 0) + 1
-    return counts
+# Internal vocabulary that must never reach public output: category labels and
+# their placeholder, routine-filing classification, scores, prompt versions.
+INTERNAL_JARGON_RE = re.compile(
+    r"\buncategori[sz]ed\b|\bcategor(y|ies|ised|ized)\b|\broutine\b|\bscor(e|es|ed|ing)\b"
+    r"|\brat(ed|ing|ings)\b|\d+\s*/\s*10\b|\bout of (10|ten)\b|\bimpact\b|\bversion\b"
+    r"|\bv\d\b|\benrich|\bprompt\b|\binsights?\b|\bnotes?\b|\bhighest-impact\b", re.I)
 
 
 def lead_prompt(items):
     lines = []
     for n, i in enumerate(items, 1):
         who = f"{i['company']} ({i['ticker']})" if i["ticker"] else i["company"]
-        lines.append(f"{n}. {who} | category: {i.get('category') or 'Uncategorised'} | "
-                     f"title: {i['headline']}\n   note: {i['insight'] or '(none)'}")
-    counts = ", ".join(f"{c}: {k}" for c, k in sorted(_category_counts(items).items(),
-                                                       key=lambda x: (-x[1], x[0])))
-    return _LEAD_PROMPT.format(n=len(items), items="\n".join(lines), counts=counts)
+        lines.append(f"{n}. {who}: {i['headline']}" + (f"\n   {i['insight']}" if i["insight"] else ""))
+    return _LEAD_PROMPT.format(n=len(items), items="\n".join(lines))
+
+
+def parse_lead(raw):
+    """The "lead" from the model's JSON reply (or the bare text if it isn't JSON)."""
+    if not raw:
+        return None
+    m = re.search(r"\{.*\}", raw, re.S)
+    if m:
+        try:
+            lead = json.loads(m.group(0)).get("lead")
+            return lead if isinstance(lead, str) else None
+        except (ValueError, AttributeError):
+            return None
+    return None if "{" in raw else raw         # half a JSON object is not a lead
 
 
 def check_lead(text, items):
@@ -267,12 +287,13 @@ def check_lead(text, items):
     if not text:
         return None
     text = re.sub(r"\s+", " ", text).strip().strip('"\'“”‘’').strip()
-    if not text or x_length(text) > 240 or _LEAD_BANNED_RE.search(text) or _URL_RE.search(text):
+    if (not text or x_length(text) > 240 or _LEAD_BANNED_RE.search(text) or _URL_RE.search(text)
+            or INTERNAL_JARGON_RE.search(text)):
         return None
     if len(re.findall(r"[.!?](?:\s|$)", text)) > 2:
         return None
-    source = " ".join(f"{i['company']} {i['ticker']} {i['headline']} {i['insight']} "
-                      f"{i.get('category') or ''}" for i in items).lower()
+    source = " ".join(f"{i['company']} {i['ticker']} {i['headline']} {i['insight']}"
+                      for i in items).lower()
     allowed = set(range(1, len(items) + 1))          # a count of the listed announcements
     for d in re.findall(r"\d+(?:[.,]\d+)?", text):
         if d.lower() not in source and not (d.isdigit() and int(d) in allowed):
@@ -289,29 +310,19 @@ def check_lead(text, items):
     return text
 
 
-def fallback_lead(items):
-    """Honest without a model: the day's top-scored announcement."""
-    if not items:
-        return ""
-    top = items[0]
-    who = f"${top['ticker']} {top['company']}" if top["ticker"] else top["company"]
-    return _fit(f"The day's most significant UK market announcement: {who}, {top['headline']}.",
-                POST_LIMIT)
-
-
 def write_lead(items, call=None):
-    """Generated lead, or None (the caller then uses fallback_lead)."""
+    """Generated lead, or None: then the thread starts with the first announcement."""
     if not items:
         return None
     if call is None:
         import ai
         from config import OLLAMA_ENRICH_MODEL
-        call = lambda prompt: ai._ollama_call(prompt, max_tokens=120, model=OLLAMA_ENRICH_MODEL,
+        call = lambda prompt: ai._ollama_call(prompt, max_tokens=250, model=OLLAMA_ENRICH_MODEL,
                                               timeout=LEAD_TIMEOUT)
-    text = call(lead_prompt(items))
-    lead = check_lead(text, items)
-    if text and not lead:
-        log(f"  ⚠ Lead post rejected, using the top item instead: {text!r}")
+    raw = call(lead_prompt(items))
+    lead = check_lead(parse_lead(raw), items)
+    if raw and not lead:
+        log(f"  ⚠ Lead post rejected; thread starts with the first announcement: {raw!r}")
     return lead
 
 
@@ -321,7 +332,7 @@ def build_digest(rows, slugs, company_count, day, now=None, lead=None):
     return {
         "date":         day.isoformat(),
         "generated_at": (now or datetime.now()).isoformat(timespec="seconds"),
-        "lead":         posts[0] if posts else None,
+        "lead":         lead if posts and lead else None,
         "items":        items,
         "posts":        posts,
     }

@@ -274,6 +274,23 @@ def _rns_key(rns_number):
     return (1, int(s), s) if s.isdigit() else (0, 0, s)
 
 
+# A closing sentence of advice to readers ("Shareholders should monitor…"): the v3
+# tic, forbidden from prompt v4 (ai.py). Rows not yet re-enriched still carry it,
+# so the export and the digest drop that sentence when the insight has another.
+_ADVICE_SENTENCE_RE = re.compile(
+    r"^(shareholders|investors)\s+(should|will want to|may want to|must|need to)\s+"
+    r"(monitor|watch|await|look|track|keep)\b", re.I)
+
+
+def clean_insight(insight):
+    """The stored insight minus any trailing advice sentences; never emptied."""
+    insight = (insight or "").strip()
+    sentences = re.split(r"(?<=[.!?])\s+", insight)
+    while len(sentences) > 1 and _ADVICE_SENTENCE_RE.match(sentences[-1]):
+        sentences.pop()
+    return " ".join(sentences)
+
+
 def format_announcement(row):
     """Shape one DB row for export. Unenriched rows get explicit nulls.
 
@@ -291,7 +308,7 @@ def format_announcement(row):
         "routine_type": routine_type(row["headline"], row["category"]),
         "enriched":     enriched,
         "impact_score": row["impact_score"] if enriched else None,
-        "insight":      (row["insight"] or None) if enriched else None,
+        "insight":      (clean_insight(row["insight"]) or None) if enriched else None,
         "key_themes":   parse_key_themes(row["key_themes"]) if enriched else None,
     }
 

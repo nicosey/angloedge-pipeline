@@ -1507,7 +1507,9 @@ class TestPromptV2(unittest.TestCase):
     def test_prompt_forbids_outside_facts(self):
         import ai
         p = ai._RNS_ENRICH_PROMPT
-        self.assertGreaterEqual(ai.RNS_PROMPT_VERSION, 3)
+        self.assertGreaterEqual(ai.RNS_PROMPT_VERSION, 4)
+        self.assertIn('no "Shareholders should monitor"', p)
+        self.assertNotIn("what shareholders should watch for next", p)
         for phrase in ("Use only the information above",
                        "Never name a company, person, product, project, place, amount, percentage or date",
                        'do not write "the headline"', "at most 2 sentences and 40 words"):
@@ -1526,7 +1528,9 @@ class TestPromptV2(unittest.TestCase):
     def test_is_formulaic(self):
         import ai
         for s in ("This announcement signifies a step forward.", "The headline indicates a deal.",
-                  "This signifies progress.", "A placing typically signals a need for cash."):
+                  "This signifies progress.", "A placing typically signals a need for cash.",
+                  "Acme's scheme moved on. Shareholders should monitor progress toward final sanction.",
+                  "Investors will want to watch the vote."):
             self.assertTrue(ai.is_formulaic(s), s)
         for s in ("Gamma's clarification deadline follows its September possible offer.",
                   "Acme has now issued three trading updates since June.", ""):
@@ -1668,9 +1672,7 @@ class TestRnsDigest(unittest.TestCase):
         import rns_digest as d
         from datetime import date
         posts = d.build_posts([self._item("A recommended offer is likely to complete.")], 1722)
-        self.assertEqual(posts, [
-            "The day's most significant UK market announcement: $RBD Reabold Resources, "
-            "Recommended All Share Offer.",
+        self.assertEqual(posts, [                                   # no lead: no lead post
             "$RBD Reabold Resources\nRecommended All Share Offer\nA recommended offer is likely to complete.",
             "Analysis for 1,700+ UK companies → angloedge.com/announcements/today"])
 
@@ -1680,13 +1682,13 @@ class TestRnsDigest(unittest.TestCase):
         long_sentences = "First sentence is short. " + "Second sentence goes on and on " * 12 + "."
         one_long = "word " * 120
         for insight in (long_sentences, one_long):
-            post = d.build_posts([self._item(insight)], 1722)[1]
+            post = d.build_posts([self._item(insight)], 1722)[0]
             self.assertLessEqual(d.x_length(post), d.POST_LIMIT)
             self.assertIn("Recommended All Share Offer", post)
-        self.assertTrue(d.build_posts([self._item(long_sentences)], 1)[1]
+        self.assertTrue(d.build_posts([self._item(long_sentences)], 1)[0]
                         .endswith("First sentence is short."))
-        self.assertTrue(d.build_posts([self._item(one_long)], 1)[1].endswith("…"))
-        huge = d.build_posts([self._item("x", headline="H " * 300, company="C " * 200)], 1)[1]
+        self.assertTrue(d.build_posts([self._item(one_long)], 1)[0].endswith("…"))
+        huge = d.build_posts([self._item("x", headline="H " * 300, company="C " * 200)], 1)[0]
         self.assertLessEqual(d.x_length(huge), d.POST_LIMIT)
 
     def _items(self):
@@ -1727,11 +1729,25 @@ class TestRnsDigest(unittest.TestCase):
         self.assertTrue(all(d.x_length(p) <= d.POST_LIMIT for p in posts))
         self.assertFalse(any("/10" in p for p in posts))
 
-    def test_lead_prompt_has_exact_counts(self):
+    def test_lead_prompt_has_no_internal_labels(self):
         import rns_digest as d
-        p = d.lead_prompt(self._items())
-        self.assertIn("Exact counts by category: Offer: 2, Capital raise: 1", p)
-        self.assertIn("Mobico Group (MCG) | category: Offer | title: Publication of Scheme Document", p)
+        items = self._items() + [dict(self._item("x"), category="")]
+        p = d.lead_prompt(items)
+        self.assertIn("2. Mobico Group (MCG): Publication of Scheme Document\n   Mobico's scheme", p)
+        listed = p[p.index("1. "):p.index("Step 1.")]
+        self.assertNotRegex(listed, r"(?i)categor|uncategori|offer:|capital raise|score|/10")
+        self.assertIn("steps in a\ntakeover", p)
+        self.assertIn('"Three UK takeovers advanced today."', p)
+
+    def test_parse_lead(self):
+        import rns_digest as d
+        self.assertEqual(d.parse_lead('```json\n{"events": ["takeover", "takeover"], '
+                                      '"lead": "Two UK takeovers advanced today."}\n```'),
+                         "Two UK takeovers advanced today.")
+        self.assertEqual(d.parse_lead("Two takeovers advanced."), "Two takeovers advanced.")
+        self.assertIsNone(d.parse_lead('{"events": [], "lead": null}'))
+        self.assertIsNone(d.parse_lead('{"lead": broken'))
+        self.assertIsNone(d.parse_lead(None))
 
     def test_check_lead_accepts_supported_text(self):
         import rns_digest as d
@@ -1749,17 +1765,34 @@ class TestRnsDigest(unittest.TestCase):
                     "Takeovers dominated, led by Rio Tinto.",              # name not in input
                     "This announcement shows a busy day for offers.",
                     "Offers dominated. Genip suspended. Mobico moved. Reabold too.",
-                    "See angloedge.com for more.", "x " * 200, "", None):
+                    "See angloedge.com for more.", "x " * 200, "", None,
+                    "Three uncategorised announcements led the day.",      # internal jargon
+                    "Two offers scored highest today.", "Takeovers were rated 9/10.",
+                    "Routine filings aside, two offers advanced.",
+                    "Two takeover categories dominated.", "The insights point to two offers."):
             self.assertIsNone(d.check_lead(bad, items), bad)
 
-    def test_write_lead_falls_back(self):
+    def test_rejected_lead_means_no_lead_post(self):
         import rns_digest as d
         items = self._items()
         with patch("rns_digest.log"):
-            self.assertIsNone(d.write_lead(items, call=lambda p: "Rio Tinto bid for everyone."))
+            self.assertIsNone(d.write_lead(items, call=lambda p: '{"lead": "Rio Tinto bid for everyone."}'))
             self.assertIsNone(d.write_lead(items, call=lambda p: None))
-        self.assertEqual(d.write_lead(items, call=lambda p: "Two offers advanced."), "Two offers advanced.")
-        self.assertTrue(d.build_posts(items, 1)[0].startswith("The day's most significant"))
+        self.assertEqual(d.write_lead(items, call=lambda p: '{"events": ["takeover"], '
+                                      '"lead": "Two offers advanced."}'), "Two offers advanced.")
+        posts = d.build_posts(items, 1)
+        self.assertEqual(len(posts), 4)
+        self.assertTrue(posts[0].startswith("$RBD Reabold Resources\n"))
+        self.assertIsNone(d.build_digest([], {}, 1, __import__("datetime").date(2026, 11, 22))["lead"])
+
+    def test_clean_insight_drops_closing_advice(self):
+        import rns_digest as d
+        self.assertEqual(d.clean_insight("Time Finance's deal moved on. Shareholders should monitor "
+                                         "progress toward final sanction."), "Time Finance's deal moved on.")
+        self.assertEqual(d.clean_insight("A. Investors will want to watch B. Shareholders should await C."), "A.")
+        only = "Shareholders should monitor the vote."
+        self.assertEqual(d.clean_insight(only), only)               # never empties an insight
+        self.assertEqual(d.clean_insight(None), "")
 
     def test_delimiter_never_inside_a_post(self):
         import rns_digest as d
@@ -1974,6 +2007,119 @@ class TestExcludedAccounts(unittest.TestCase):
             ("2", "2026-11-23T09:00:00", "Acme", "ACM", "Offer", 8, "x", None),
             ("3", "2026-11-23T10:00:00", "HFC", "HFC", "£5,000,000,000 Secured Euro Medium Term Note", 8, "x", None)])
         self.assertEqual([r["rns_number"] for r in d.rows_for_day(con, date(2026, 11, 23), 7)], ["2"])
+
+
+class TestSampleAudit(unittest.TestCase):
+    """enrich_diagnostics --sample-audit and the gate it opens in enrich_backlog."""
+
+    def _seed(self, tmpdir):
+        import db
+        db.init_db()
+        days = ["2026-11-23", "2026-11-24", "2026-11-25"]          # Mon-Wed
+        anns = []
+        for i in range(48):
+            anns.append({"rns_number": str(i), "timestamp": f"{days[i % 3]}T{8 + i % 8:02d}:00:00",
+                         "company_name": f"Co {i}", "ticker": f"C{i}", "headline": f"Offer update {i}",
+                         "url": f"u{i}", "category": ""})
+        db.save_rns_announcements(anns)
+        for i in range(48):
+            db.update_rns_enrichment(str(i), 1 + i % 10, f"Co {i} moved its offer on.", [], version=3)
+
+    def _fake_enrich(self, score_of):
+        return lambda anns: [(a["rns_number"], {"impact_score": score_of(a), "insight":
+                              f"{a['company_name']} moved on. Shareholders should monitor it."
+                              if int(a["rns_number"]) % 2 == 0 else f"{a['company_name']} moved on.",
+                              "key_themes": []}) for a in anns]
+
+    def test_stratified_sample_covers_every_band(self):
+        import enrich_diagnostics as d
+        rows = [{"rns_number": str(i), "impact_score": 1 + i % 10} for i in range(200)]
+        picked = d.stratified_sample(rows, 100, 11)
+        self.assertEqual(len(picked), 100)
+        self.assertEqual(len({r["rns_number"] for r in picked}), 100)
+        for lo, hi in d.SAMPLE_BANDS:
+            self.assertEqual(sum(lo <= r["impact_score"] <= hi for r in picked), 25)
+        self.assertEqual(picked, d.stratified_sample(rows, 100, 11))          # seeded
+
+    def test_gate_checks(self):
+        import enrich_diagnostics as d
+        rows = [{"impact_score": s, "new_score": s, "judge_label": "clean", "formulaic": False}
+                for s in (2, 3, 5, 6, 7, 8, 9, 10)]
+        tied = {"days": {"2026-11-23": {"top": [9] * 5, "distinct": 1}},
+                "mean_new_by_old_band": {"1-4": 2.5, "5-6": 5.5, "7-8": 7.5, "9-10": 9.5}}
+        checks = {n: ok for n, ok, _ in d.gate_checks(rows, tied)}
+        self.assertTrue(checks["unsupported (judge)"] and checks["formulaic"] and checks["score rises with old band"])
+        self.assertTrue(checks["days with an all-equal top 5"])                 # one tied day allowed
+        tied["days"]["2026-11-24"] = {"top": [9] * 5, "distinct": 1}
+        tied["mean_new_by_old_band"]["9-10"] = 7.6
+        checks = {n: ok for n, ok, _ in d.gate_checks(rows, tied)}
+        self.assertFalse(checks["days with an all-equal top 5"])
+        self.assertFalse(checks["score rises with old band"])
+
+    def test_sample_audit_writes_unapproved_sheet_and_nothing_to_db(self):
+        import db, enrich_diagnostics as d
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("db.DB_PATH", os.path.join(tmpdir, "t.db")), patch("db.log"):
+                self._seed(tmpdir)
+                con = db._connect()
+                with patch("enrich_diagnostics.log"):
+                    res = d.sample_audit(con, n=20, seed=1, days=3, workers=2,
+                                         enrich_fn=self._fake_enrich(lambda a: 9),
+                                         judge_fn=lambda r: ("clean", ""),
+                                         out_dir=os.path.join(tmpdir, "a"), today=datetime(2026, 11, 28))
+                stored = con.execute("SELECT COUNT(*) FROM rns_announcements WHERE enrichment_version = 3").fetchone()[0]
+                con.close()
+            with open(res["path"]) as f:
+                sheet = json.load(f)
+        self.assertEqual(stored, 48)                                             # DB untouched
+        self.assertFalse(sheet["approved"])
+        self.assertEqual(len(sheet["rows"]), 20)
+        self.assertTrue(res["path"].endswith(f"insights_v{d.ai.RNS_PROMPT_VERSION}_sample_2026-11-28.json"))
+        self.assertEqual(len(sheet["separation"]["days"]), 3)
+        self.assertTrue(any(r["formulaic"] for r in sheet["rows"]))             # closing advice caught
+        checks = {c["name"]: c["passed"] for c in sheet["checks"]}
+        self.assertFalse(checks["days with an all-equal top 5"])               # everything a 9
+        self.assertFalse(checks["score rises with old band"])
+
+    def test_approved_sample_and_backlog_gate(self):
+        import enrich_backlog as eb, enrich_diagnostics as d
+        v = d.ai.RNS_PROMPT_VERSION
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self.assertIsNone(d.approved_sample(v, tmpdir))
+            path = os.path.join(tmpdir, f"insights_v{v}_sample_2026-11-28.json")
+            with open(path, "w") as f:
+                json.dump({"prompt_version": v, "approved": False}, f)
+            self.assertIsNone(d.approved_sample(v, tmpdir))
+            with open(path, "w") as f:
+                json.dump({"prompt_version": v, "approved": True}, f)
+            self.assertEqual(d.approved_sample(v, tmpdir), path)
+            self.assertIsNone(d.approved_sample(v + 1, tmpdir))
+        with patch("enrich_diagnostics.approved_sample", return_value=None):
+            self.assertFalse(eb.stale_allowed()[0])
+            self.assertTrue(eb.stale_allowed(skip_check=True)[0])
+        with patch("enrich_diagnostics.approved_sample", return_value="audits/x.json"):
+            self.assertTrue(eb.stale_allowed()[0])
+
+    def test_backlog_without_approval_skips_stale_rows(self):
+        import db, enrich_backlog as eb
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("db.DB_PATH", os.path.join(tmpdir, "t.db")), patch("db.log"):
+                _seed_rns([("1", "Offer for Acme", "", "2026-11-20T09:00:00"),
+                           ("2", "Final Results", "Results", "2026-11-20T10:00:00")])
+                db.update_rns_enrichment("1", 8, "old", [], version=1)        # stale
+                con = db._connect()
+                self.assertEqual({r["rns_number"] for r in eb.eligible_rows(con)}, {"1", "2"})
+                self.assertEqual({r["rns_number"] for r in eb.eligible_rows(con, include_stale=False)}, {"2"})
+                con.close()
+                self.assertEqual([a["rns_number"] for a in eb._get_work(10, set(), include_stale=False)], ["2"])
+
+    def test_export_drops_closing_advice(self):
+        from export_companies import format_announcement, clean_insight
+        row = {"timestamp": "2026-11-27T07:00:00", "category": "", "headline": "Update on Regulatory Conditions",
+               "url": None, "impact_score": 9, "key_themes": "[]",
+               "insight": "Time Finance's deal moved on. Shareholders should monitor progress toward final sanction."}
+        self.assertEqual(format_announcement(row)["insight"], "Time Finance's deal moved on.")
+        self.assertEqual(clean_insight("Shareholders should monitor the vote."), "Shareholders should monitor the vote.")
 
 
 class TestClearRoutineEnrichment(unittest.TestCase):
